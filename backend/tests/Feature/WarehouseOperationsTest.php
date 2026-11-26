@@ -23,6 +23,32 @@ class WarehouseOperationsTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_default_warehouse_is_available_for_receipts_without_running_a_seeder(): void
+    {
+        $category = Category::factory()->create(['is_active' => true]);
+        $product = Product::factory()->for($category)->create();
+        $variant = ProductVariant::factory()->for($product)->create();
+        $warehouse = Warehouse::query()->where('code', 'main')->firstOrFail();
+
+        $this->assertSame(1, (int) $warehouse->is_active);
+
+        $this->actingAs($this->userWithRole(UserRole::WarehouseOperator))
+            ->postJson('/api/v1/admin/warehouse/receipts', [
+                'variant_id' => $variant->id,
+                'quantity' => 3,
+                'note' => 'Первичное поступление',
+            ])
+            ->assertCreated()
+            ->assertJsonPath('data.on_hand', 3);
+
+        $this->assertDatabaseHas('stock_movements', [
+            'warehouse_id' => $warehouse->id,
+            'product_variant_id' => $variant->id,
+            'type' => 'receipt',
+            'quantity_delta' => 3,
+        ]);
+    }
+
     public function test_warehouse_operator_can_receive_and_reconcile_stock_with_a_movement_log(): void
     {
         [$variant, $balance, $warehouse] = $this->variantAndBalance(onHand: 5, reserved: 2);

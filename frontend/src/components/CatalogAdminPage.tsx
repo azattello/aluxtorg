@@ -116,16 +116,31 @@ function toUtcDate(value: FormDataEntryValue | null): string | null {
 }
 
 function parseAttributes(value: string): Record<string, string> {
-  return Object.fromEntries(
-    value.split('\n')
-      .map((line) => line.split('=').map((part) => part.trim()))
-      .filter((parts) => parts.length === 2 && parts[0] !== '' && parts[1] !== '')
-      .map(([key, entry]) => [key, entry]),
-  )
+  const entries = value.split('\n')
+    .map((line, index) => {
+      const trimmed = line.trim()
+      if (!trimmed) return null
+
+      const colonIndex = trimmed.indexOf(':')
+      const equalsIndex = trimmed.indexOf('=')
+      const separators = [colonIndex, equalsIndex].filter((index) => index >= 0)
+      const separatorIndex = separators.length ? Math.min(...separators) : -1
+      const key = separatorIndex >= 0 ? trimmed.slice(0, separatorIndex).trim() : ''
+      const entry = separatorIndex >= 0 ? trimmed.slice(separatorIndex + 1).trim() : ''
+
+      if (!key || !entry) {
+        throw new Error(`Характеристика в строке ${index + 1}: укажите название и значение через двоеточие.`)
+      }
+
+      return [key, entry] as const
+    })
+    .filter((entry): entry is readonly [string, string] => entry !== null)
+
+  return Object.fromEntries(entries)
 }
 
 function attributesText(attributes: Record<string, string>): string {
-  return Object.entries(attributes).map(([key, value]) => `${key}=${value}`).join('\n')
+  return Object.entries(attributes).map(([key, value]) => `${key}: ${value}`).join('\n')
 }
 
 export function CatalogAdminPage({ user, error: sessionError }: { user: AuthUser | null; error?: string | null }) {
@@ -139,6 +154,9 @@ export function CatalogAdminPage({ user, error: sessionError }: { user: AuthUser
   const [editingCategory, setEditingCategory] = useState<Category | null>(null)
   const [editingBanner, setEditingBanner] = useState<Banner | null>(null)
   const [variants, setVariants] = useState<VariantForm[]>([{ ...initialVariant }])
+  const [pendingImages, setPendingImages] = useState<File[]>([])
+  const [pendingImagePreviews, setPendingImagePreviews] = useState<string[]>([])
+  const [mainImageKey, setMainImageKey] = useState<string | null>(null)
   const [productSearch, setProductSearch] = useState('')
   const [productQuery, setProductQuery] = useState('')
   const [productStatus, setProductStatus] = useState('')
@@ -149,6 +167,12 @@ export function CatalogAdminPage({ user, error: sessionError }: { user: AuthUser
   const [viewMode, setViewMode] = useState<ViewMode>('cards')
 
   const canManageCatalog = user && ['manager', 'administrator', 'super_administrator'].includes(user.role)
+
+  useEffect(() => {
+    const previews = pendingImages.map((image) => URL.createObjectURL(image))
+    setPendingImagePreviews(previews)
+    return () => previews.forEach((preview) => URL.revokeObjectURL(preview))
+  }, [pendingImages])
 
   const loadCatalog = async () => {
     setLoading(true)
@@ -182,12 +206,16 @@ export function CatalogAdminPage({ user, error: sessionError }: { user: AuthUser
   const resetProduct = () => {
     setEditingProduct(null)
     setVariants([{ ...initialVariant }])
+    setPendingImages([])
+    setMainImageKey(null)
     const form = document.querySelector<HTMLFormElement>('#product-form')
     form?.reset()
   }
 
   const startProductEdit = (product: Product) => {
     setEditingProduct(product)
+    setPendingImages([])
+    setMainImageKey(product.images[0] ? `existing:${product.images[0].id}` : null)
     setVariants(product.variants.map((variant) => ({
       id: variant.id,
       sku: variant.sku,
@@ -236,12 +264,36 @@ export function CatalogAdminPage({ user, error: sessionError }: { user: AuthUser
         { method: editingProduct ? 'PATCH' : 'POST', body: JSON.stringify(payload) },
       )
 
-      const images = values.getAll('images').filter((image): image is File => image instanceof File && image.size > 0)
-      for (const image of images) {
+      const uploadedImages: ProductImage[] = []
+      for (const image of pendingImages) {
         const upload = new FormData()
         upload.set('image', image)
         upload.set('alt_text', saved.data.name)
-        await apiRequest(`/admin/products/${saved.data.id}/images`, { method: 'POST', body: upload })
+        const response = await apiRequest<{ data: ProductImage }>(`/admin/products/${saved.data.id}/images`, {
+          method: 'POST',
+          body: upload,
+        })
+        uploadedImages.push(response.data)
+      }
+
+      const allImages = [
+        ...(editingProduct?.images ?? []).map((image) => ({ key: `existing:${image.id}`, image })),
+        ...uploadedImages.map((image, index) => ({ key: `pending:${index}`, image })),
+      ]
+      const selectedMainKey = mainImageKey
+        ?? (allImages[0]?.key ?? null)
+      const orderedImages = allImages.sort((left, right) => {
+        if (left.key === selectedMainKey) return -1
+        if (right.key === selectedMainKey) return 1
+        return left.image.sort_order - right.image.sort_order
+      })
+      for (const [index, entry] of orderedImages.entries()) {
+        if (entry.image.sort_order !== index) {
+          await apiRequest(`/admin/products/${saved.data.id}/images/${entry.image.id}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ sort_order: index }),
+          })
+        }
       }
 
       setMessage(editingProduct ? 'Товар обновлён.' : 'Товар создан.')
@@ -469,9 +521,10 @@ export function CatalogAdminPage({ user, error: sessionError }: { user: AuthUser
                       </div>
                       {product.images.length > 0 && (
                         <div className="mt-4 flex flex-wrap gap-3">
-                          {product.images.map((image) => (
+                          {product.images.map((image, index) => (
                             <div className="relative" key={image.id}>
                               <img className="size-20 rounded-lg border object-cover" src={image.secure_url} alt={image.alt_text} />
+                              {index === 0 && <span className="absolute bottom-1 left-1 rounded bg-background/90 px-1.5 py-0.5 text-[10px] font-medium">Главное</span>}
                               <button aria-label="Удалить изображение" className="absolute -right-2 -top-2 rounded-full bg-card p-1 shadow" disabled={busy} onClick={() => void removeProductImage(product, image)} type="button"><Trash2 className="size-3.5 text-destructive" /></button>
                             </div>
                           ))}
@@ -556,19 +609,80 @@ export function CatalogAdminPage({ user, error: sessionError }: { user: AuthUser
                           <input checked={variant.is_returnable} className="mt-1 accent-primary" onChange={(event) => setVariants((current) => current.map((item, position) => position === index ? { ...item, is_returnable: event.target.checked } : item))} type="checkbox" />
                           <span>Разрешён возврат только целой, нераспечатанной упаковки этого SKU. Товары, продаваемые на отрез (например, единица «м»), и использованный материал вернуть нельзя.</span>
                         </label>
-                        <label className="block text-xs font-medium">Характеристики (строка key=value на каждую)
-                          <textarea className="mt-1 min-h-16 w-full rounded-lg border bg-background px-3 py-2 text-sm" onChange={(event) => setVariants((current) => current.map((item, position) => position === index ? { ...item, attributes: event.target.value } : item))} value={variant.attributes} />
+                        <label className="block text-xs font-medium">Характеристики
+                          <textarea className="mt-1 min-h-20 w-full rounded-lg border bg-background px-3 py-2 text-sm" onChange={(event) => setVariants((current) => current.map((item, position) => position === index ? { ...item, attributes: event.target.value } : item))} placeholder={'Цвет: натуральный\nСостав: хлопок'} value={variant.attributes} />
+                          <span className="mt-1 block font-normal text-muted-foreground">Каждую характеристику укажите с новой строки в формате «Название: значение».</span>
                         </label>
                         {variants.length > 1 && <button className="text-xs text-destructive" onClick={() => setVariants((current) => current.filter((_, position) => position !== index))} type="button">Убрать вариант</button>}
                       </fieldset>
                     ))}
                   </div>
-                  <label className="block text-sm font-medium">Изображения товара
-                    <span className="mt-2 flex min-h-11 cursor-pointer items-center gap-2 rounded-xl border border-dashed px-3 text-sm font-normal text-muted-foreground">
-                      <ImagePlus className="size-4" /> Выберите JPG, PNG или WebP (до 5 МБ каждое)
-                      <input accept="image/jpeg,image/png,image/webp" className="sr-only" multiple name="images" type="file" />
-                    </span>
-                  </label>
+                  <div className="space-y-3">
+                    <label className="block text-sm font-medium">Изображения товара
+                      <span className="mt-2 flex min-h-11 cursor-pointer items-center gap-2 rounded-xl border border-dashed px-3 text-sm font-normal text-muted-foreground">
+                        <ImagePlus className="size-4" /> Выберите JPG, PNG или WebP (до 5 МБ каждое)
+                        <input accept="image/jpeg,image/png,image/webp" className="sr-only" multiple name="images" onChange={(event) => {
+                          const selectedFiles = Array.from(event.currentTarget.files ?? [])
+                          if (selectedFiles.length && !mainImageKey && !editingProduct?.images.length && pendingImages.length === 0) {
+                            setMainImageKey('pending:0')
+                          }
+                          setPendingImages((current) => [...current, ...selectedFiles])
+                          event.currentTarget.value = ''
+                        }} type="file" />
+                      </span>
+                    </label>
+                    {(editingProduct?.images.length || pendingImages.length > 0) ? (
+                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                        {editingProduct?.images.map((image) => {
+                          const imageKey = `existing:${image.id}`
+                          const isMain = (mainImageKey ?? (editingProduct.images[0] ? `existing:${editingProduct.images[0].id}` : null)) === imageKey
+                          return (
+                            <div className="space-y-2" key={image.id}>
+                              <div className="relative">
+                                <img className="aspect-square w-full rounded-xl border object-cover" src={image.secure_url} alt={image.alt_text} />
+                                {isMain && <span className="absolute left-2 top-2 rounded-lg bg-background/90 px-2 py-1 text-xs font-medium">Главное фото</span>}
+                              </div>
+                              <button className="w-full rounded-lg border px-2 py-1.5 text-xs hover:bg-muted disabled:opacity-50" disabled={isMain || busy} onClick={() => setMainImageKey(imageKey)} type="button">
+                                {isMain ? 'Главное фото' : 'Сделать главным'}
+                              </button>
+                            </div>
+                          )
+                        })}
+                        {pendingImages.map((image, index) => {
+                          const imageKey = `pending:${index}`
+                          const fallbackMainKey = editingProduct?.images[0] ? `existing:${editingProduct.images[0].id}` : 'pending:0'
+                          const isMain = (mainImageKey ?? fallbackMainKey) === imageKey
+                          return (
+                            <div className="space-y-2" key={`${image.name}-${image.lastModified}-${index}`}>
+                              <div className="relative">
+                                <img className="aspect-square w-full rounded-xl border object-cover" src={pendingImagePreviews[index]} alt={image.name} />
+                                {isMain && <span className="absolute left-2 top-2 rounded-lg bg-background/90 px-2 py-1 text-xs font-medium">Главное фото</span>}
+                                <button aria-label={`Убрать ${image.name}`} className="absolute right-2 top-2 rounded-full bg-background/90 p-1.5 text-destructive" onClick={() => {
+                                  const nextImages = pendingImages.filter((_, position) => position !== index)
+                                  setPendingImages(nextImages)
+                                  setMainImageKey((current) => {
+                                    if (current === imageKey) {
+                                      return editingProduct?.images[0]
+                                        ? `existing:${editingProduct.images[0].id}`
+                                        : nextImages.length ? 'pending:0' : null
+                                    }
+                                    if (current?.startsWith('pending:')) {
+                                      const currentIndex = Number(current.slice('pending:'.length))
+                                      if (currentIndex > index) return `pending:${currentIndex - 1}`
+                                    }
+                                    return current
+                                  })
+                                }} type="button"><Trash2 className="size-4" /></button>
+                              </div>
+                              <button className="w-full rounded-lg border px-2 py-1.5 text-xs hover:bg-muted disabled:opacity-50" disabled={isMain || busy} onClick={() => setMainImageKey(imageKey)} type="button">
+                                {isMain ? 'Главное фото' : 'Сделать главным'}
+                              </button>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    ) : <p className="text-xs text-muted-foreground">После выбора здесь появятся миниатюры. Первое изображение будет главным, его можно изменить.</p>}
+                  </div>
                   {editingProduct && editingVariant.length > 0 && (
                     <p className="text-xs text-muted-foreground">Сохранение списка отключает пропущенные варианты, но не удаляет их из истории заказов.</p>
                   )}
